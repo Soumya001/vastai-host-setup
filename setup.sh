@@ -1,7 +1,7 @@
 #!/bin/bash
 # =============================================================================
 # Vast.ai Host Machine Setup Script
-# Supports single and multi-GPU machines on Ubuntu 22.04/24.04
+# Supports single and multi-GPU machines on Ubuntu 22.04/24.04/26.04
 # =============================================================================
 
 set -euo pipefail
@@ -21,9 +21,51 @@ banner() {
 cat << 'EOF'
  ╔══════════════════════════════════════════════════════╗
  ║          Vast.ai Host Setup — by MasterTech          ║
- ║   Single & Multi-GPU | Ubuntu 22.04/24.04 Ready      ║
+ ║   Single & Multi-GPU | Ubuntu 22.04–26.04 Ready       ║
  ╚══════════════════════════════════════════════════════╝
 EOF
+}
+
+# ── Storage: extend LVM + remove Docker loopback ─────────────────────────────
+setup_storage() {
+  step "Storage preparation"
+
+  # LVM: extend logical volume to use all available space
+  # Ubuntu installer often allocates only 100GB on a 1TB drive
+  if command -v lvextend &>/dev/null; then
+    FREE_PE=$(vgdisplay --units g 2>/dev/null | grep "Free  PE" | awk '{print $5}' || echo "0")
+    if [[ "${FREE_PE%.*}" -gt 10 ]]; then
+      info "Extending LVM to use all free space (${FREE_PE}GB available)..."
+      lvextend -l +100%FREE /dev/ubuntu-vg/ubuntu-lv 2>/dev/null || true
+      resize2fs /dev/ubuntu-vg/ubuntu-lv 2>/dev/null || xfs_growfs / 2>/dev/null || true
+      success "LVM extended — $(df -h / | awk 'NR==2{print $2}') total"
+    else
+      success "LVM already using full disk — $(df -h / | awk 'NR==2{print $2}') total"
+    fi
+  fi
+
+  # Remove Docker loopback partition if present — use main filesystem instead
+  # Vast.ai installer creates a loopback file that limits Docker to ~74GB
+  if mount | grep -q "docker-loop"; then
+    warn "Docker loopback detected — migrating to main filesystem for full disk access"
+    systemctl stop docker.service docker.socket containerd.service 2>/dev/null
+    pkill -9 dockerd 2>/dev/null; pkill -9 containerd 2>/dev/null
+    sleep 3
+    mkdir -p /var/lib/docker-migrated
+    cp -a /var/lib/docker/* /var/lib/docker-migrated/ 2>/dev/null || true
+    umount -l /var/lib/docker 2>/dev/null
+    rm -rf /var/lib/docker
+    mv /var/lib/docker-migrated /var/lib/docker
+    sed -i '/docker-loop/d' /etc/fstab
+    LOOP_FILE=$(losetup -a 2>/dev/null | grep docker | cut -d: -f1)
+    [[ -n "$LOOP_FILE" ]] && losetup -d "$LOOP_FILE" 2>/dev/null
+    rm -f /var/lib/docker-loop.xfs 2>/dev/null
+    systemctl start containerd.service docker.service 2>/dev/null || true
+    sleep 3
+    success "Docker migrated off loopback — using full disk"
+  fi
+
+  success "Storage: $(df -h / | awk 'NR==2{print $4}') free / $(df -h / | awk 'NR==2{print $2}') total"
 }
 
 # ── Pre-flight checks ─────────────────────────────────────────────────────────
@@ -107,40 +149,15 @@ collect_inputs() {
   fi
   info "→ Forward these ports on your router to this machine's LAN IP"
 
-  # Public IP
-  ask "\nEnter your public/WAN IP address (shared by all machines behind router):"
-  DETECTED_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || echo "")
-  [[ -n "$DETECTED_IP" ]] && info "Detected public IP: $DETECTED_IP"
-  read -rp "  Public IP [${DETECTED_IP}]: " PUBLIC_IP
-  PUBLIC_IP="${PUBLIC_IP:-$DETECTED_IP}"
-  [[ -z "$PUBLIC_IP" ]] && error "Public IP required"
-
-  # Network interface
+  # Network interface (auto-detect)
   DEFAULT_IFACE=$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')
   ask "\nNetwork interface for this machine:"
   ip link show 2>/dev/null | grep -E '^[0-9]+:' | awk -F': ' '{print "  " $2}' | grep -v lo || true
   read -rp "  Interface [${DEFAULT_IFACE}]: " NETWORK_IFACE
   NETWORK_IFACE="${NETWORK_IFACE:-$DEFAULT_IFACE}"
 
-  # LAN IP
-  DETECTED_LAN=$(ip -4 addr show "$NETWORK_IFACE" 2>/dev/null | grep -oP '(?<=inet\s)\d+\.\d+\.\d+\.\d+' | head -1)
-  ask "\nThis machine's static LAN IP (will be configured via netplan):"
-  read -rp "  LAN IP [${DETECTED_LAN}]: " LAN_IP
-  LAN_IP="${LAN_IP:-$DETECTED_LAN}"
-  [[ -z "$LAN_IP" ]] && error "LAN IP required"
-
-  # Gateway
-  DETECTED_GW=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')
-  ask "\nRouter/gateway IP:"
-  read -rp "  Gateway [${DETECTED_GW}]: " GATEWAY
-  GATEWAY="${GATEWAY:-$DETECTED_GW}"
-
-  # Subnet (extract from current IP or ask)
-  DETECTED_CIDR=$(ip -4 addr show "$NETWORK_IFACE" 2>/dev/null | grep -oP '(?<=inet\s)\d+\.\d+\.\d+\.\d+/\d+' | head -1 | cut -d'/' -f2)
-  DETECTED_CIDR="${DETECTED_CIDR:-24}"
-  ask "\nSubnet prefix (usually 24 for /24 = 255.255.255.0):"
-  read -rp "  Prefix [${DETECTED_CIDR}]: " SUBNET_PREFIX
-  SUBNET_PREFIX="${SUBNET_PREFIX:-$DETECTED_CIDR}"
+  # LAN IP (auto-detect, for display only — DHCP is used)
+  LAN_IP=$(ip -4 addr show "$NETWORK_IFACE" 2>/dev/null | grep -oP '(?<=inet\s)\d+\.\d+\.\d+\.\d+' | head -1)
 
   # GPU pricing
   ask "\nGPU rental price in \$/hr (check vast.ai marketplace for competitive prices):"
@@ -161,13 +178,12 @@ collect_inputs() {
   echo ""
   echo -e "${BOLD}─── Configuration Summary ───────────────────────────────${RESET}"
   echo -e "  Hostname      : ${GREEN}$MACHINE_NAME${RESET}"
+  echo -e "  GPU(s)        : ${GREEN}${GPU_COUNT:-?} × ${GPU_NAMES:-unknown}${RESET}"
   echo -e "  Machine #     : ${GREEN}$MACHINE_NUM${RESET}"
   echo -e "  Port range    : ${GREEN}${PORT_START}–${PORT_END}${RESET}  ← forward on router"
-  echo -e "  Public IP     : ${GREEN}$PUBLIC_IP${RESET}"
-  echo -e "  LAN IP        : ${GREEN}${LAN_IP}/${SUBNET_PREFIX}${RESET}"
-  echo -e "  Gateway       : ${GREEN}$GATEWAY${RESET}"
-  echo -e "  Interface     : ${GREEN}$NETWORK_IFACE${RESET}"
+  echo -e "  Network       : ${GREEN}DHCP on $NETWORK_IFACE${RESET} (LAN: ${LAN_IP:-detecting})"
   echo -e "  GPU price     : ${GREEN}\$${GPU_PRICE}/hr${RESET}  (min bid \$${MIN_BID_PRICE})"
+  echo -e "  Min GPUs      : ${GREEN}${GPU_COUNT:-1}${RESET}"
   echo -e "  Speedtest srv : ${GREEN}${SPEEDTEST_SERVER:-auto-detect}${RESET}"
   echo -e "  Vast API key  : ${GREEN}${VAST_API_KEY:0:12}…${RESET}"
   echo -e "${BOLD}─────────────────────────────────────────────────────────${RESET}"
@@ -176,31 +192,31 @@ collect_inputs() {
   [[ "${confirm,,}" == "n" ]] && exit 0
 }
 
-# ── Static IP via Netplan ─────────────────────────────────────────────────────
-setup_static_ip() {
-  step "Static IP configuration (netplan)"
+# ── Network (DHCP + DNS) ──────────────────────────────────────────────────────
+setup_network() {
+  step "Network configuration (netplan)"
 
-  NETPLAN_FILE="/etc/netplan/99-vastai-static.yaml"
+  # Remove any stale static IP configs from previous runs
+  rm -f /etc/netplan/99-vastai-static.yaml 2>/dev/null
+
+  # Use DHCP with reliable DNS — static IPs should be set via router DHCP reservation
+  NETPLAN_FILE="/etc/netplan/50-vastai-dhcp.yaml"
   cat > "$NETPLAN_FILE" << YAML
 network:
   version: 2
   ethernets:
     ${NETWORK_IFACE}:
-      dhcp4: false
-      addresses:
-        - ${LAN_IP}/${SUBNET_PREFIX}
-      routes:
-        - to: default
-          via: ${GATEWAY}
+      dhcp4: true
       nameservers:
         addresses:
           - 8.8.8.8
-          - 8.8.4.4
+          - 1.1.1.1
 YAML
 
   chmod 600 "$NETPLAN_FILE"
   netplan generate 2>/dev/null && netplan apply 2>/dev/null || warn "netplan apply failed — check config manually"
-  success "Static IP set: ${LAN_IP}/${SUBNET_PREFIX} via $GATEWAY"
+  success "Network: DHCP on $NETWORK_IFACE with Google/Cloudflare DNS"
+  info "→ Set a static IP via your router's DHCP reservation for ${LAN_IP}"
 }
 
 # ── Hostname ──────────────────────────────────────────────────────────────────
@@ -218,15 +234,32 @@ setup_kaalia() {
   if systemctl is-active --quiet vastai.service 2>/dev/null; then
     info "Kaalia already running — skipping install, updating config only"
   else
-    info "Downloading Vast.ai installer from console.vast.ai/install..."
-    wget -q "https://console.vast.ai/install" -O /tmp/vast-install.py || \
-      curl -fsSL "https://console.vast.ai/install" -o /tmp/vast-install.py
+    # Method 1: Official install-wizard (preferred — handles Docker/GPU automatically)
+    WIZARD_URL="https://s3.amazonaws.com/public.vast.ai/host-installer-wizard-linux-x86_64"
+    INSTALL_URL="https://console.vast.ai/install"
+    WIZARD_OK=false
 
-    # Patch 1: Python 3.13+ removed 'pipes' module — replace with shlex
-    sed 's/import pipes/import shlex as pipes/' /tmp/vast-install.py > /tmp/vast-install-patched.py
+    info "Downloading Vast.ai install wizard..."
+    if wget -q "$WIZARD_URL" -O /tmp/install-wizard 2>/dev/null && \
+       wget -q "$INSTALL_URL" -O /tmp/vast-install.py 2>/dev/null; then
+      chmod +x /tmp/install-wizard
+      info "Running install wizard (this takes several minutes)..."
+      /tmp/install-wizard --installer-path /tmp/vast-install.py --api-key "$VAST_API_KEY" 2>&1 | \
+        grep -E "=>|Error|error|fail|Daemon|Running|GPU|nvidia|Done|success|NVML|NCCL|Test|pulling" || true
+      systemctl is-active --quiet vastai.service 2>/dev/null && WIZARD_OK=true
+    fi
 
-    # Patch 2: Skip legacy apt-key Docker block (removed in Ubuntu 24.04+)
-    python3 << 'PYEOF' 2>/dev/null || true
+    # Method 2: Patched Python installer (fallback for when wizard fails)
+    if ! $WIZARD_OK; then
+      warn "Install wizard failed or unavailable — trying patched Python installer..."
+      wget -q "$INSTALL_URL" -O /tmp/vast-install.py 2>/dev/null || \
+        curl -fsSL "$INSTALL_URL" -o /tmp/vast-install.py
+
+      # Patch: Python 3.13+ removed 'pipes' module — replace with shlex
+      sed 's/import pipes/import shlex as pipes/' /tmp/vast-install.py > /tmp/vast-install-patched.py
+
+      # Patch: Skip legacy apt-key Docker block (removed in Ubuntu 24.04+)
+      python3 << 'PYEOF' 2>/dev/null || true
 with open('/tmp/vast-install-patched.py', 'r') as f:
     content = f.read()
 OLD_MARKER = 'process_check_call("curl -qfsSL https://download.docker.com/linux/ubuntu/gpg | apt-key add -"'
@@ -247,9 +280,10 @@ with open('/tmp/vast-install-patched.py', 'w') as f:
     f.write(content)
 PYEOF
 
-    info "Running Vast.ai installer with API key..."
-    python3 /tmp/vast-install-patched.py "$VAST_API_KEY" 2>&1 | \
-      grep -E "=>|Error|error|fail|Daemon|Running|GPU|nvidia|Done|success" || true
+      info "Running patched Vast.ai installer..."
+      python3 /tmp/vast-install-patched.py "$VAST_API_KEY" 2>&1 | \
+        grep -E "=>|Error|error|fail|Daemon|Running|GPU|nvidia|Done|success" || true
+    fi
   fi
 
   # Set API key in kaalia config (ensure it's current)
@@ -260,13 +294,14 @@ PYEOF
     success "API key written to ${KAALIA_DIR}/api_key"
   fi
 
-  # Set public IP in Vast.ai via API
-  curl -s -X PUT \
-    -H "Authorization: Bearer ${VAST_API_KEY}" \
-    -H "Content-Type: application/json" \
-    -d "{\"public_ipaddr\": \"${PUBLIC_IP}\"}" \
-    "https://console.vast.ai/api/v0/users/self/" > /dev/null 2>&1 || true
-  success "Public IP set: $PUBLIC_IP"
+  # Write host_port_range — Kaalia reads from /var/lib/vastai_kaalia/ (NOT /data/)
+  echo "${PORT_START}-${PORT_END}" > "${KAALIA_DIR}/host_port_range"
+  chown vastai_kaalia:docker "${KAALIA_DIR}/host_port_range" 2>/dev/null || true
+  success "Port range written: ${PORT_START}-${PORT_END}"
+
+  # Fix speedtest_mirrors permissions
+  touch "${KAALIA_DIR}/data/speedtest_mirrors" 2>/dev/null
+  chown vastai_kaalia:docker "${KAALIA_DIR}/data/speedtest_mirrors" 2>/dev/null || true
 }
 
 # ── Docker configuration ──────────────────────────────────────────────────────
@@ -381,7 +416,9 @@ if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^C\.'; then
 fi
 docker container prune -f 2>/dev/null
 docker builder prune --all -f 2>/dev/null
+docker image prune -f 2>/dev/null
 fstrim /var/lib/docker 2>/dev/null
+fstrim / 2>/dev/null
 SCRIPT
   chmod +x /usr/local/bin/vastai_docker_cleanup.sh
 
@@ -518,16 +555,19 @@ list_machine() {
     return
   fi
 
+  # Multi-GPU: set min_chunk to GPU count so renters get full RAM
+  MIN_CHUNK="${GPU_COUNT:-1}"
+
   $VASTAI_BIN list machine "$MACHINE_ID" \
     --price_gpu "$GPU_PRICE" \
     --price_min_bid "$MIN_BID_PRICE" \
     --price_disk 0.15 \
     --price_inetu 0.005 \
     --price_inetd 0.005 \
-    --min_chunk 1 \
+    --min_chunk "$MIN_CHUNK" \
     --duration "6 months" 2>&1 || warn "Listing failed — run manually after Kaalia fully starts"
 
-  success "Machine $MACHINE_ID listed at \$${GPU_PRICE}/GPU/hr (duration: 6 months)"
+  success "Machine $MACHINE_ID listed at \$${GPU_PRICE}/GPU/hr (min ${MIN_CHUNK} GPU, duration: 6 months)"
 }
 
 # ── Self test ─────────────────────────────────────────────────────────────────
@@ -624,10 +664,11 @@ for m in data.get('machines',[]):
   echo ""
   echo -e "  Machine ID    : ${CYAN}$MACHINE_ID${RESET}"
   echo -e "  Hostname      : ${CYAN}$MACHINE_NAME${RESET}"
-  echo -e "  LAN IP        : ${CYAN}${LAN_IP}/${SUBNET_PREFIX}${RESET}"
-  echo -e "  Public IP     : ${CYAN}$PUBLIC_IP${RESET}"
+  echo -e "  GPU(s)        : ${CYAN}${GPU_COUNT:-?} × ${GPU_NAMES:-unknown}${RESET}"
+  echo -e "  LAN IP        : ${CYAN}${LAN_IP:-$(hostname -I | awk '{print $1}')}${RESET} (DHCP)"
   echo -e "  Kaalia ports  : ${CYAN}${ACTUAL_PORTS}${RESET}  ← forward these on router"
-  echo -e "  GPU price     : ${CYAN}\$${GPU_PRICE}/hr${RESET}"
+  echo -e "  GPU price     : ${CYAN}\$${GPU_PRICE}/hr${RESET} (min ${GPU_COUNT:-1} GPU)"
+  echo -e "  Disk          : ${CYAN}$(df -h / | awk 'NR==2{print $4}') free / $(df -h / | awk 'NR==2{print $2}') total${RESET}"
   echo -e "  Listing ends  : ${CYAN}6 months from now${RESET} (run scripts/relist.sh every ~5 months)"
   echo ""
   echo -e "  Services:"
@@ -646,7 +687,7 @@ for m in data.get('machines',[]):
   fi
   echo ""
   echo -e "  Disk cleanup  : ${GREEN}Auto-cleanup timer active${RESET} — runs hourly after rentals"
-  echo -e "    → Prunes stopped containers + build cache + fstrim (reclaims docker loop space)"
+  echo -e "    → Prunes containers + images + build cache + fstrim"
   echo -e "    → Manual: sudo bash scripts/cleanup_now.sh"
   echo ""
   echo -e "  Useful commands:"
@@ -662,12 +703,13 @@ main() {
   clear
   banner
   echo ""
+  setup_storage
   preflight
   collect_inputs
   # Show estimated ports first so user can start configuring router while setup runs
   show_router_guide "Estimated — configure now"
   setup_hostname
-  setup_static_ip
+  setup_network
   setup_kaalia
   setup_nvidia_toolkit
   setup_docker
