@@ -12,7 +12,7 @@
 
 <br/>
 
-> **Automates everything:** static IP, port forwarding guide, Kaalia daemon install, Docker config, NVIDIA setup, marketplace listing, self-test verification, hourly storage cleanup, and **auto price adjustment** — all from a single interactive script.
+> **Automates everything:** storage expansion, Docker loopback fix, port forwarding guide, Kaalia daemon install, Docker config, NVIDIA setup, multi-GPU support, marketplace listing, self-test verification, hourly storage cleanup, and **auto price adjustment** — all from a single interactive script.
 
 </div>
 
@@ -34,8 +34,12 @@ sudo bash setup.sh
 Most GPU owners lose money because setup is complex. This script handles **everything** needed to list a machine on [Vast.ai](https://vast.ai) — the GPU cloud marketplace where your idle hardware earns real money.
 
 **Problems it solves:**
-- 🔧 Kaalia installer crashes on Python 3.13+ → **auto-patched**
-- 🌐 Public IP & ports not configured → **auto-detected & guided**
+- 💾 Ubuntu allocates only 100GB on a 1TB drive → **auto-extends LVM to full disk**
+- 🔁 Docker stuck on 74GB loopback partition → **auto-migrates to main filesystem**
+- 🔧 Kaalia installer crashes on Python 3.13+ / Ubuntu 26.04 → **install-wizard + patched fallback**
+- 🔌 Kaalia can't find port range → **writes to correct path** (`/var/lib/vastai_kaalia/`)
+- 🌐 Ports not configured → **auto-detected & guided**
+- 🎮 Multi-GPU machines split RAM → **auto-sets min_chunk so renters get full RAM**
 - 🔑 API key setup scattered → **single input, applied everywhere**
 - ❓ Unknown CPU showing on dashboard → **Docker image corruption fix**
 - 💾 Disk fills up after rentals → **hourly auto-cleanup with fstrim**
@@ -61,7 +65,7 @@ Most GPU owners lose money because setup is complex. This script handles **every
 
 | | Minimum |
 |--|---------|
-| 🐧 **OS** | Ubuntu 22.04 / 24.04 or Debian 12 |
+| 🐧 **OS** | Ubuntu 22.04 / 24.04 / 26.04 or Debian 12 |
 | 🎮 **GPU** | NVIDIA RTX / Tesla / A-series with drivers installed |
 | 🧠 **RAM** | **Must be ≥ GPU VRAM** *(RTX 5080 16GB needs 17GB+ RAM)* |
 | 💾 **Storage** | 200 GB+ SSD recommended |
@@ -88,10 +92,7 @@ sudo bash setup.sh
 | Hostname | ❌ | e.g. `gpu-rig-1` |
 | Machine number | ❌ | Sequential per machine (1, 2, 3...) |
 | Port range | ✅ Auto-calc | Can override if needed |
-| Public IP | ✅ Auto-detect | Your router's WAN IP |
-| LAN IP | ✅ Auto-detect | This machine's fixed internal IP |
-| Gateway | ✅ Auto-detect | Router IP |
-| Network interface | ✅ Auto-detect | NIC name |
+| Network interface | ✅ Auto-detect | NIC name (uses DHCP) |
 | GPU price $/hr | ❌ | Check [vast.ai marketplace](https://vast.ai) |
 | Speedtest server | Optional | Leave blank to auto-select |
 
@@ -116,17 +117,19 @@ All machines can share **one public IP** — port ranges separate them.
 
 | Step | What Happens |
 |------|-------------|
+| 💾 Storage | Extends LVM to use full disk, removes Docker loopback partition |
 | 🛠️ Pre-flight | Checks OS, NVIDIA drivers, Docker |
-| 🌍 Static IP | Configures via netplan (survives reboots) |
-| ⚙️ Kaalia Daemon | Downloads, patches Python 3.13+ fix, installs |
+| 🌐 Network | DHCP + DNS via netplan (set static IP via router DHCP reservation) |
+| ⚙️ Kaalia Daemon | Install-wizard first, patched Python installer fallback (Python 3.13+ fix) |
 | 🐳 Docker | Sets nvidia runtime without breaking non-GPU containers |
 | 🎮 NVIDIA Toolkit | Installs + verifies GPU accessible in Docker |
 | 📖 dmidecode | Installs + sudoers (fixes "Unknown CPU" on dashboard) |
+| 🔌 Port Range | Writes host_port_range for Kaalia (correct path) |
 | 🏃 Services | Starts vastai + metrics, disables broken bouncer |
-| 🔄 Auto-cleanup | Hourly timer: prune containers + build cache + fstrim |
+| 🔄 Auto-cleanup | Hourly timer: prune containers + images + build cache + fstrim |
 | 💰 Price watcher | Hourly cron: checks market, auto-undercuts cheapest competitor |
 | 🐕 Watchdog | Every 15 min: restarts Kaalia if down or containers stuck-failing |
-| 📋 Listing | Lists machine on marketplace with your pricing |
+| 📋 Listing | Lists machine with pricing (multi-GPU: min_chunk = GPU count) |
 | ✅ Self-test | Runs Vast.ai verification (GPU, RAM, ECC, NCCL tests) |
 
 ---
@@ -178,6 +181,7 @@ The `price_watcher.sh` script runs **every hour via cron** and automatically adj
 
 | GPU | Floor price (shown to renters) |
 |-----|-------------------------------|
+| RTX 3060 | $0.053/hr minimum |
 | RTX 5060 Ti | $0.080/hr minimum |
 | RTX 5070 | $0.120/hr minimum |
 | RTX 5080 | $0.173/hr minimum |
@@ -225,14 +229,20 @@ Vast.ai verifies machines that pass the self-test:
 
 | ❌ Problem | ✅ Fix |
 |-----------|--------|
-| Installer crashes (Python 3.13+) | Auto-patched by setup.sh |
+| Installer crashes (Python 3.13+) | Uses install-wizard first, patched Python fallback |
+| Only 100GB on a 1TB drive | `setup_storage` auto-extends LVM to full disk |
+| Docker stuck on 74GB loopback | Auto-detected and migrated to main filesystem |
+| Ports: N/A on dashboard | `host_port_range` written to correct Kaalia path |
+| Multi-GPU shows half RAM | `min_chunk` auto-set to GPU count |
 | "Unknown CPU" on dashboard | Restart `vastai.service` |
 | Speed showing 0 Mbps | Wait 10 min — Kaalia auto-reports |
 | Self-test: **RAM < VRAM** | Add physical RAM — hardware requirement |
 | Self-test: **No offers found** | `bash scripts/relist.sh` |
+| Self-test stuck at "loading" | Port forwarding not configured on router |
 | Non-GPU containers fail | Ensure `default-runtime` NOT set to `nvidia` in daemon.json |
 | `vastai_bouncer` fails | Auto-disabled by setup.sh |
 | Storage fills up | Auto-cleanup timer handles it hourly |
+| `speedtest_mirrors` permission denied | Auto-fixed with correct ownership |
 
 ---
 
