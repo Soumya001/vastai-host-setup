@@ -11,11 +11,11 @@ STAMP     = os.path.expanduser("~/.vastai_price_last_run")
 LOCK      = os.path.expanduser("~/.vastai_manager.lock")
 PRICE_INT = 3600   # seconds between price updates (1 hour)
 LOG_MAX   = 2000   # max log lines before rotation
-VAST_FEE  = 1.331
+VAST_FEE  = 1.4    # empirical: listed*1.4 = dph_base renters see (was 1.331, wrong)
 UNDERCUT  = 0.95
 MIN_DIFF  = 0.02
-FLOOR     = {"RTX 5070": 0.090, "RTX 5060 Ti": 0.060, "RTX 5080": 0.130, "RTX 3060": 0.040}
-OUR_IDS   = {119138, 119163, 119168, 137402, 141557}
+FLOOR     = {"RTX 5070": 0.058, "RTX 5060 Ti": 0.035, "RTX 5080": 0.085, "RTX 3060": 0.025}
+OUR_IDS   = {119138, 119163, 119168, 141847, 141849}
 
 def log(msg):
     line = f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
